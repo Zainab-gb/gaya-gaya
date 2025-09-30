@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover" />
+  <title>WebAR: Gaya pada Balok (Markerless) — Enhanced</title>
+  <style>
+    html,body{height:100%;margin:0;overflow:hidden;font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial}
+    #ui{position:fixed;left:10px;top:10px;padding:10px;background:rgba(255,255,255,0.95);backdrop-filter:blur(4px);border-radius:8px;z-index:4;max-width:360px}
+    label{display:block;margin:6px 0;font-size:14px}
+    input[type=range]{width:100%}
+    button,input[type=checkbox]{margin-right:6px}
+    #hint{font-size:12px;color:#333;margin-top:8px}
+    #fallbackMsg{position:fixed;left:10px;bottom:10px;background:rgba(0,0,0,0.7);color:white;padding:8px;border-radius:6px;z-index:3}
+    .numBox{background:#f5f5f5;padding:6px;border-radius:6px;margin-top:6px;font-size:13px}
+    .row{display:flex;gap:8px;align-items:center}
+    .small{font-size:12px;color:#444}
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <strong>WebAR — Gaya pada Balok (Enhanced)</strong>
+    <label>Sudut kemiringan: <span id="angleVal">20</span>°
+      <input id="angle" type="range" min="0" max="60" value="20">
+    </label>
+    <div class="row">
+      <label><input id="showWeight" type="checkbox" checked> W</label>
+      <label><input id="showNormal" type="checkbox" checked> N</label>
+      <label><input id="showFriction" type="checkbox" checked> f</label>
+      <label><input id="showTension" type="checkbox"> T</label>
+      <label><input id="autoSlide" type="checkbox"> Auto-slide</label>
+    </div>
+    <label>Koef. gesek μ: <input id="mu" type="number" step="0.01" value="0.2" style="width:80px"> </label>
+
+    <div class="numBox" id="numbers">
+      <div><strong>Nilai gaya (N):</strong></div>
+      <div class="small">W = mg: <span id="Wval">-</span></div>
+      <div class="small">N (normal): <span id="Nval">-</span></div>
+      <div class="small">W∥ (paralel): <span id="Wpar">-</span></div>
+      <div class="small">W⊥ (perp): <span id="Wperp">-</span></div>
+      <div class="small">f (gesek): <span id="fval">-</span></div>
+      <div class="small">T (tegangan): <span id="Tval">-</span></div>
+      <div class="small">a (percepatan sepanjang bidang): <span id="aval">-</span></div>
+    </div>
+
+    <div style="margin-top:8px">
+      <button id="reset">Reset posisi</button>
+      <button id="placeBtn">Tap untuk Letakkan Plane</button>
+      <button id="screenshot">Ambil Screenshot</button>
+    </div>
+    <div id="hint">Instruksi: buka di Chrome/Edge Android yang mendukung WebXR. Ketuk "Tap untuk Letakkan Plane", arahkan kamera ke permukaan datar dan ketuk layar untuk menempatkan. Jika perangkat tidak mendukung AR, akan muncul preview 3D.</div>
+  </div>
+  <div id="fallbackMsg" style="display:none">Perangkat tidak mendukung WebXR AR — menampilkan preview 3D. (Desktop: geser mouse untuk melihat)</div>
+
+  <script type="module">
+    import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.150.1/build/three.module.js';
+    import { ARButton } from 'https://cdn.jsdelivr.net/npm/three@0.150.1/examples/jsm/webxr/ARButton.js';
+    import { OrbitControls } from 'https://cdn.jsdelivr.net/npm/three@0.150.1/examples/jsm/controls/OrbitControls.js';
+
+    let camera, scene, renderer;
+    let reticle, controller;
+    let planeGroup = null; // group that contains plane + block + vectors
+
+    // physical state for sliding animation
+    const phys = {
+      mass: 1.0,
+      vel: 0, // speed along plane (positive down-slope)
+      posAlong: 0, // displacement along plane from initial
+      sliding: false
+    };
+
+    const params = {
+      angle: 20,
+      mu: 0.2,
+      showWeight: true,
+      showNormal: true,
+      showFriction: true,
+      showTension: false,
+      autoSlide: false
+    };
+
+    init();
+    animate();
+
+    function init(){
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+
+      scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x000000);
+
+      camera = new THREE.PerspectiveCamera(70, window.innerWidth/window.innerHeight, 0.01, 20);
+
+      renderer = new THREE.WebGLRenderer({antialias:true, alpha:true});
+      renderer.setPixelRatio(window.devicePixelRatio);
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.xr.enabled = true;
+      container.appendChild(renderer.domElement);
+
+      // Light
+      const hemi = new THREE.HemisphereLight(0xffffff,0xbbbbff,1);
+      scene.add(hemi);
+
+      // Reticle for placement
+      const ringGeo = new THREE.RingGeometry(0.08,0.12,32).rotateX(-Math.PI/2);
+      const ringMat = new THREE.MeshBasicMaterial({color:0x00ff00});
+      reticle = new THREE.Mesh(ringGeo, ringMat);
+      reticle.matrixAutoUpdate = false;
+      reticle.visible = false;
+      scene.add(reticle);
+
+      // Controller
+      controller = renderer.xr.getController(0);
+      controller.addEventListener('select', onSelect);
+      scene.add(controller);
+
+      // AR Button
+      document.body.appendChild(ARButton.createButton(renderer, {requiredFeatures: ['hit-test']}));
+
+      // Fallback: Orbit controls for desktop preview
+      const controls = new OrbitControls(camera, renderer.domElement);
+      controls.target.set(0,0, -1);
+      camera.position.set(0, 1.6, 1.5);
+      controls.update();
+
+      // UI bindings
+      document.getElementById('angle').addEventListener('input', (e)=>{params.angle = Number(e.target.value); document.getElementById('angleVal').innerText = params.angle; updatePlane();});
+      document.getElementById('mu').addEventListener('input', (e)=>{params.mu = Number(e.target.value); updateVectors();});
+      document.getElementById('showWeight').addEventListener('change', (e)=>{params.showWeight=e.target.checked; updateVectors();});
+      document.getElementById('showNormal').addEventListener('change', (e)=>{params.showNormal=e.target.checked; updateVectors();});
+      document.getElementById('showFriction').addEventListener('change', (e)=>{params.showFriction=e.target.checked; updateVectors();});
+      document.getElementById('showTension').addEventListener('change', (e)=>{params.showTension=e.target.checked; updateVectors();});
+      document.getElementById('autoSlide').addEventListener('change', (e)=>{params.autoSlide=e.target.checked; if(!params.autoSlide){ phys.vel=0; phys.posAlong=0; phys.sliding=false; resetBlockPosition(); } });
+      document.getElementById('reset').addEventListener('click', ()=>{ if(planeGroup){ planeGroup.position.set(0,0,-1); planeGroup.rotation.set(0,0,0); phys.vel=0; phys.posAlong=0; phys.sliding=false; updatePlane(); } });
+
+      document.getElementById('placeBtn').addEventListener('click', ()=>{ enterARAndPlace(); });
+      document.getElementById('screenshot').addEventListener('click', takeScreenshot);
+
+      window.addEventListener('resize', onWindowResize);
+
+      // Check WebXR support; if not supported show fallback message
+      if(!navigator.xr){
+        document.getElementById('fallbackMsg').style.display = 'block';
+        // create immediate preview at fixed position
+        createPlaneGroup();
+        planeGroup.position.set(0,0,-1);
+        updatePlane();
+      }
+
+      // request reference space and hit-test setup when session starts
+      renderer.xr.addEventListener('sessionstart', async ()=>{
+        const session = renderer.xr.getSession();
+        const viewerSpace = await session.requestReferenceSpace('viewer');
+        const hitTestSource = await session.requestHitTestSource({space: viewerSpace});
+        renderer.xr.hitTestSource = hitTestSource;
+        renderer.xr.addEventListener('sessionend', ()=>{ renderer.xr.hitTestSource = null; });
+      });
+
+    }
+
+    function enterARAndPlace(){
+      alert('Masuk mode AR. Arahkan kamera ke permukaan datar lalu ketuk layar untuk menempatkan plane. Jika tidak mendukung AR, akan muncul preview 3D.');
+    }
+
+    function onSelect(){
+      if(reticle.visible){
+        if(!planeGroup) createPlaneGroup();
+        planeGroup.matrix.copy(reticle.matrix);
+        planeGroup.matrix.decompose(planeGroup.position, planeGroup.quaternion, planeGroup.scale);
+        updatePlane();
+      }else{
+        if(!planeGroup) createPlaneGroup();
+        const dir = new THREE.Vector3(0,0,-1).applyQuaternion(camera.quaternion);
+        planeGroup.position.copy(camera.position).add(dir.multiplyScalar(1));
+        updatePlane();
+      }
+    }
+
+    function createPlaneGroup(){
+      planeGroup = new THREE.Group();
+
+      const planeMat = new THREE.MeshStandardMaterial({color:0x999999, metalness:0.2, roughness:0.7});
+      const planeGeo = new THREE.PlaneGeometry(1.6, 0.8);
+      const planeMesh = new THREE.Mesh(planeGeo, planeMat);
+      planeMesh.castShadow = false;
+      planeMesh.receiveShadow = true;
+      planeMesh.rotation.x = -Math.PI/2; // default lay flat
+      planeMesh.name = 'plane';
+      planeGroup.add(planeMesh);
+
+      const base = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.02, 0.8), new THREE.MeshStandardMaterial({color:0x444444}));
+      base.position.y = -0.01;
+      base.rotation.x = 0;
+      planeGroup.add(base);
+
+      const blockGeo = new THREE.BoxGeometry(0.18, 0.12, 0.12);
+      const blockMat = new THREE.MeshStandardMaterial({color:0x1565c0});
+      const block = new THREE.Mesh(blockGeo, blockMat);
+      block.position.set(0,0.06, -0.15);
+      block.name = 'block';
+      planeGroup.add(block);
+
+      const arrows = new THREE.Group();
+      arrows.name = 'vectors';
+      planeGroup.add(arrows);
+
+      const ropeMat = new THREE.LineBasicMaterial({color:0x000000});
+      const ropeGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0,0.12,-0.15), new THREE.Vector3(0,0.5,-0.15)]);
+      const rope = new THREE.Line(ropeGeo, ropeMat);
+      rope.name = 'rope';
+      rope.visible = false;
+      planeGroup.add(rope);
+
+      scene.add(planeGroup);
+    }
+
+    function updatePlane(){
+      if(!planeGroup) return;
+      const plane = planeGroup.getObjectByName('plane');
+      const block = planeGroup.getObjectByName('block');
+
+      const theta = THREE.MathUtils.degToRad(params.angle);
+      plane.rotation.set(-Math.PI/2 + theta, 0, 0);
+
+      // reset block position relative to plane
+      resetBlockPosition();
+
+      updateVectors();
+    }
+
+    function resetBlockPosition(){
+      if(!planeGroup) return;
+      const plane = planeGroup.getObjectByName('plane');
+      const block = planeGroup.getObjectByName('block');
+      phys.vel = 0; phys.posAlong = 0; phys.sliding = false;
+      // place block near top of plane
+      block.position.set(0, 0.06, -0.25);
+      block.rotation.set(plane.rotation.x, 0, 0);
+    }
+
+    function updateVectors(){
+      if(!planeGroup) return;
+      const arrows = planeGroup.getObjectByName('vectors');
+      while(arrows.children.length) arrows.remove(arrows.children[0]);
+
+      const block = planeGroup.getObjectByName('block');
+      const plane = planeGroup.getObjectByName('plane');
+      const theta = THREE.MathUtils.degToRad(params.angle);
+      const mass = phys.mass;
+      const g = 9.81;
+
+      // compute components
+      const W = mass * g;
+      const Wpar = W * Math.sin(theta);
+      const Wperp = W * Math.cos(theta);
+      const N = Wperp;
+      const fmax = params.mu * N;
+
+      // Determine friction (static vs kinetic omitted for simplicity) — use f = min(fmax, Wpar)
+      const f = Math.min(fmax, Math.abs(Wpar));
+
+      // T is zero unless tension enabled (not physically connected to anchor here)
+      const T = params.showTension ? 0.0 : 0.0;
+
+      // acceleration along plane (down-slope positive)
+      const net = Wpar - f - T;
+      const a = net / mass;
+
+      // update numeric UI
+      document.getElementById('Wval').innerText = W.toFixed(2);
+      document.getElementById('Nval').innerText = N.toFixed(2);
+      document.getElementById('Wpar').innerText = Wpar.toFixed(2);
+      document.getElementById('Wperp').innerText = Wperp.toFixed(2);
+      document.getElementById('fval').innerText = f.toFixed(2);
+      document.getElementById('Tval').innerText = T.toFixed(2);
+      document.getElementById('aval').innerText = a.toFixed(3);
+
+      // Weight vector (downwards)
+      if(params.showWeight){
+        const origin = new THREE.Vector3().copy(block.position).add(new THREE.Vector3(0,0.06,0));
+        const dir = new THREE.Vector3(0,-1,0);
+        arrows.add(makeArrow(origin, dir, 0.25, 'W = mg'));
+      }
+
+      // Normal
+      if(params.showNormal){
+        const normal = new THREE.Vector3(0,1,0).applyEuler(plane.rotation);
+        const origin = new THREE.Vector3().copy(block.position).add(new THREE.Vector3(0,0.06,0));
+        arrows.add(makeArrow(origin, normal, 0.18, 'N'));
+      }
+
+      // Friction
+      if(params.showFriction){
+        const downSlope = new THREE.Vector3(0,-1,0).projectOnPlane(new THREE.Vector3(0,1,0).applyEuler(plane.rotation)).normalize();
+        const fdir = downSlope.clone().negate();
+        const len = 0.18 * Math.min(1, f / (W));
+        const origin = new THREE.Vector3().copy(block.position).add(new THREE.Vector3(0,0.06,0)).add(downSlope.clone().multiplyScalar(0.05));
+        arrows.add(makeArrow(origin, fdir, len, 'f'));
+      }
+
+      // Tension
+      const rope = planeGroup.getObjectByName('rope');
+      if(params.showTension){
+        rope.visible = true;
+        const start = new THREE.Vector3().copy(block.position).add(new THREE.Vector3(0,0.12,0));
+        const upPoint = start.clone().add(new THREE.Vector3(0,0.6,0).applyEuler(plane.rotation));
+        rope.geometry.setFromPoints([start, upPoint]);
+        const tdir = upPoint.clone().sub(start).normalize();
+        arrows.add(makeArrow(start, tdir.negate(), 0.25, 'T'));
+      }else{
+        rope.visible = false;
+      }
+
+      // determine sliding intention
+      phys.wantA = a; // store for animation loop
+      // if user enabled autoSlide and acceleration down-slope positive -> start sliding
+      if(params.autoSlide && a > 0.0005){ phys.sliding = true; }
+      else if(!params.autoSlide) phys.sliding = false;
+    }
+
+    function makeArrow(origin, dir, length, label){
+      const group = new THREE.Group();
+      const color = label === 'W = mg' ? 0x222222 : label === 'N' ? 0x00aa00 : label === 'f' ? 0xaa7700 : 0x0000aa;
+      const arrow = new THREE.ArrowHelper(dir.clone().normalize(), origin, length, color, 0.06, 0.03);
+      group.add(arrow);
+
+      const sprite = makeTextSprite(label);
+      sprite.position.copy(origin).add(dir.clone().normalize().multiplyScalar(length + 0.06));
+      sprite.scale.set(0.45,0.22,1);
+      group.add(sprite);
+      return group;
+    }
+
+    function makeTextSprite(message){
+      const canvas = document.createElement('canvas');
+      canvas.width = 256; canvas.height = 128;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = 'rgba(255,255,255,0.95)';
+      ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.fillStyle = 'black';
+      ctx.font = '28px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(message, canvas.width/2, canvas.height/2 + 8);
+      const texture = new THREE.CanvasTexture(canvas);
+      texture.needsUpdate = true;
+      const material = new THREE.SpriteMaterial({map:texture});
+      const sprite = new THREE.Sprite(material);
+      return sprite;
+    }
+
+    function onWindowResize(){
+      camera.aspect = window.innerWidth/window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    // screenshot
+    function takeScreenshot(){
+      renderer.domElement.toBlob(function(blob){
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = 'webar_screenshot.png';
+        document.body.appendChild(a); a.click(); a.remove();
+        URL.revokeObjectURL(url);
+      });
+    }
+
+    // animation loop
+    function animate(){
+      renderer.setAnimationLoop(render);
+    }
+
+    function render(timestamp, frame){
+      // hit test for reticle
+      if(frame && renderer.xr.hitTestSource){
+        const referenceSpace = renderer.xr.getReferenceSpace();
+        const hitTestResults = frame.getHitTestResults(renderer.xr.hitTestSource);
+        if(hitTestResults.length > 0){
+          const hit = hitTestResults[0];
+          const pose = hit.getPose(referenceSpace);
+          reticle.visible = true;
+          reticle.matrix.fromArray(pose.transform.matrix);
+        } else {
+          reticle.visible = false;
+        }
+      }
+
+      // physics update for sliding
+      if(planeGroup){
+        updateVectors(); // recompute forces
+        if(phys.sliding){
+          // simple integrator along plane: use phys.wantA as acceleration down-slope
+          const dt = Math.min(0.05, (renderer.info.render.frame > 0) ? 0.016 : 0.016); // approx dt
+          phys.vel += phys.wantA * dt;
+          phys.posAlong += phys.vel * dt;
+
+          // move block along plane's local Z (negative means up-slope if we defined earlier)
+          const block = planeGroup.getObjectByName('block');
+          // compute direction of down-slope in plane local coords: along -Z axis of plane
+          // We'll translate block.position.z by +posAlong (since initial was -0.25)
+          const z0 = -0.25;
+          block.position.z = z0 + phys.posAlong;
+
+          // limit so it doesn't fall off plane bounds
+          if(block.position.z > 0.35){ phys.sliding=false; phys.vel=0; }
+        }
+      }
+
+      renderer.render(scene, camera);
+    }
+
+  </script>
+</body>
+</html>
